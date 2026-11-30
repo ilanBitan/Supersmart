@@ -1,0 +1,10 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: scango
+      POSTGRES_USER: scango
+      POSTGRES_PASSWORD: scango
+    ports:
+      # Host 5433 (not 5432, which other local Postgres instances often use), bound to localhost only.
+      - "127.0.0.1:5433:5432"
