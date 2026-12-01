@@ -699,9 +699,4 @@ writing N+1). In this run the insert collision happened first, and the test stop
 To repeat it: remove that one annotation line, run
 `.\mvnw.cmd test "-Dtest=ScanUnitItemIntegrationTest#twentyConcurrentScansOfSameProductSumToTwenty"`, then restore it.
 
-## Not built yet
-
-- Promotion types that combine different products (e.g. "bread + milk for 15"). See [Promotions](#promotions).
-- Showing each discount on its line (the API shows discounts per promotion only).
-- Caching, idempotency keys, monitoring and a production profile. See [Before production](#before-production-hundreds-of-stores).
-- Out of scope for the task: opening carts, checkout and payment, price updates from the POS, reporting to the POS, and user authentication.
+© Ilan Bitan
