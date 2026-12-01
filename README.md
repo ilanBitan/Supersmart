@@ -16,6 +16,8 @@ This is a backend service for adding a scanned product to a shopping cart. It ha
 | **Observed in that run's logs** | Flyway applied `V1 - schema`, `V2 - promotions` and the repeatable `seed demo data` ("Successfully applied 3 migrations… now at version v2"). Hibernate `ddl-auto=validate` accepted every entity mapping, including `promotion.params` as `jsonb`, because the Spring context started and the promotion tests read the seeded promotions. There were no `CART_BUSY` lock timeouts and no data-integrity errors. |
 | **Manual demo (passed)** | On 2026-12-01, with the app running from PowerShell, `POST /carts/1/items` with Bamba (`7290000000015`) was sent three times using the `Invoke-RestMethod` command under "Try one scan". All three responses had **`lineId` 1**, and `quantity` went **1 → 2 → 3**. Line totals were **4.90, 9.80 and 14.70**, and cart totals were **4.90, 9.80 and 12.00**. The third scan applied "3 Bamba for 12" **once**, with a **2.70** discount, bringing the subtotal of 14.70 to 12.00. |
 | **Manual run (started)** | On 2026-12-01, `.\mvnw.cmd spring-boot:run` in PowerShell started the compose Postgres as `127.0.0.1:5433->5432`. Flyway logged `Database: jdbc:postgresql://127.0.0.1:5433/scango (PostgreSQL 16.16)` and applied `V1`, `V2` and the seed. The app started on port 8080, and `GET /carts/1` returned `200` with an empty OPEN cart. The first attempt had failed because host port 5432 was already taken by another project's Postgres container, which is why the host port is now 5433. |
+| **Final review scans (passed)** | On 2026-12-01, a clean checkout of `f12db34` passed the full suite (77/77). Run from that checkout on port 8081, because 8080 was taken by another running instance, it also passed these scans. **Weighted:** label `2001234012508` into cart 3 (store 2) gave a `WEIGHTED` line, 1.250 kg × 8.50/kg = **10.63**. **Rejected:** a scan into cart 2 returned **HTTP 409** with `"code":"CART_NOT_OPEN"` and the message *"Cart 2 is CHECKOUT_IN_PROGRESS; items can only be scanned into an OPEN cart"*, and cart 2 stayed empty. Also seen: a unit scan in store 2 at 5.20, and "10% off dairy" saving 0.69 on milk. |
+| **README startup and examples (passed)** | On 2026-12-01, from a clean checkout of `f12db34` with this README, the steps under "Run it" started PostgreSQL (`127.0.0.1:5433`) and the app on **port 8080**. The examples were then copied from this README and run without changes. **Weighted scan into cart 1:** added one new line, `WEIGHTED` 1.250 kg × 7.90/kg = **9.88**; the cart's existing line was unchanged and its subtotal rose by exactly 9.88. **Rejected scan into cart 2:** printed `HTTP 409` and the `CART_NOT_OPEN` body, and cart 2 stayed empty. |
 | **Lock check (passed)** | The 20-concurrent-scans test was run 3 times on 2026-12-01. **With the lock:** passed. **With only `@Lock(PESSIMISTIC_WRITE)` removed:** failed with `expected: 200 OK but was: 409 CONFLICT`; the log shows 9 scans rejected by the unique index `uq_cart_item_unit_line`. **Lock restored:** passed. |
 | **Mutation checks (passed)** | Each mistake below was introduced on purpose, caught by the tests, then reverted. **Weighted rounding switched to `HALF_EVEN`:** `WeightedLineRoundingTest` failed on the 150 g case. **Engine stops rounding packs before comparing:** 10 engine tests failed, including all 4 rounding tests. **Engine lets a later option win a tie:** the tie-break test failed. |
 
@@ -26,7 +28,6 @@ starting Spring. Later runs reuse the image.
 Not verified yet:
 
 - A lock wait longer than 3 seconds returning `409 CART_BUSY`. No test covers this.
-- The manual weighted-scan command and the rejected-scan example below. Only the unit scan was run by hand.
 - The repeatable seed rerunning on a database that already has its rows. Tests always start from an empty database. The `V100` cleanup steps are also untested, and no database has ever had `V100`.
 - The rest of the error codes in the table below. The integration tests cover 400 `VALIDATION_ERROR` and `INVALID_BARCODE`, 404 `CART_NOT_FOUND`, `PRODUCT_NOT_FOUND` and `PRODUCT_NOT_SOLD_IN_STORE`, 409 `CART_NOT_OPEN`, and 422 `WEIGHT_REQUIRED`. The others come from the code only.
 
@@ -283,6 +284,109 @@ A pack can be used several times on the same line, for example "3 for 12" twice 
   - The trade-off: editing an existing seed row doesn't change a database that already has it. Add a new row, or reset the local database.
 - PostgreSQL keeps running after the app stops (`spring.docker.compose.lifecycle-management: start-only`).
 
+## Before production (hundreds of stores)
+
+The design stays the same: one Postgres primary, stateless pods, and a row lock per cart. Carts never block each other,
+so more stores means more parallel carts, not more contention. What changes is the operational work around it, in
+priority order.
+
+### 1. Scan latency
+
+While holding the cart lock, a scan today does 5 indexed reads (cart, product, price, existing line, all lines), 1–2 writes, and the active-promotions query.
+- **Cache the hot reads:**
+  - product by barcode
+  - price by (store, product), but only with a short, agreed staleness window, because a stale price at scan time is the price the shopper pays (see [Keeping cached prices and promotions fresh](#keeping-cached-prices-and-promotions-fresh))
+  - active promotions by store
+
+  Use an in-process cache on each pod, e.g. Caffeine. After warm-up, a scan only touches the database for the cart row and its lines.
+- **Shorten the locked section:**
+  - Do the product and price lookups *before* taking the cart lock. A cart's store never changes, so the store id can be read without the lock.
+  - The lock then covers only: check OPEN, update the line, and read the lines.
+  - Never add a network call inside the lock.
+- **Set a latency target and test it:** for example, p99 under 100 ms at the server, measured with a load test that matches peak-hour traffic (thousands of shoppers across hundreds of stores) before go-live.
+
+### 2. Database connection pool sizing
+
+- **Keep the total under Postgres's limit:** pods × pool size must stay below `max_connections`. With many pods, put **PgBouncer** in transaction-pooling mode in front of Postgres, and keep each pod's pool small (roughly 10–20 connections).
+- **Move the lock timeout:** with transaction pooling, a session-level `SET` doesn't stick to your session, so today's `connection-init-sql: SET lock_timeout` stops working. Set it per transaction (`SET LOCAL lock_timeout`) or on the database role (`ALTER ROLE … SET lock_timeout`).
+- **Fail fast when the pool is exhausted:** set Hikari's `connectionTimeout` to about 1 s and return a clear error, rather than letting requests pile up.
+- **Remember waiting scans hold connections:** a scan waiting for a cart lock keeps its connection. Size the pool from measured lock waits, not only from request rate.
+
+### 3. Cart lock contention
+
+- **Where contention comes from:** only one shopper's own overlapping requests (double taps, client retries), never other shoppers.
+- **Lower the timeout:** reduce `lock_timeout` from 3 s to about 1 s, and have the app retry `409 CART_BUSY` with a short backoff.
+- **Watch lock waits:** turn on `log_lock_waits`, and track lock-wait time and `CART_BUSY` responses as metrics. A rise means something is holding locks too long, such as a slow query or a long transaction.
+- **When to look further:** if one cart ever becomes truly hot, consider queueing that cart's scans. There's no sign this is needed.
+
+### 4. Idempotency for client retries
+
+A retried request after a timeout currently adds a second unit, and the server can't tell a retry from a genuine
+second scan of an identical item.
+- **The client sends a key:** an `Idempotency-Key` header, one UUID per physical scan, kept the same across retries.
+- **The server stores it:** in `scan_request(cart_id, idempotency_key UNIQUE, response, created_at)`, inside the same transaction and under the cart lock.
+- **A repeated key gets the stored response,** without adding anything.
+- **Old keys are cleaned up:** delete them after, e.g., 24 hours.
+
+This also fixes the documented limitation for weighted labels: two bags with the same weight have different keys,
+while a retried request for one bag has the same key.
+
+### 5. Monitoring
+
+- **Metrics** (Micrometer and Prometheus):
+  - scan latency (p50, p95, p99) by outcome code
+  - error rate per code (`CART_BUSY`, `CONFLICT`, 5xx)
+  - Hikari active and pending connections, and timeouts
+  - lock-wait time
+  - cache hit rate and how stale the cache is
+  - the number of skipped promotions
+- **Logs:**
+  - Structured JSON logs carrying a request id, `cartId` and `storeId`.
+  - Log rejected scans (4xx) at INFO with their error code: today they aren't logged at all, so "my scan was refused" can't be traced.
+  - Reduce Hibernate's duplicate SQL error lines.
+- **Alerts:**
+  - p99 latency or 5xx rate above target
+  - pool exhaustion
+  - any "Skipping promotion" error, which means a bad promotion row in some store
+- **Tracing** across the client, the API and the database.
+
+### 6. Disabling demo seeds, and other production settings
+
+- **Drop the seed:** a `prod` profile with `spring.flyway.locations=classpath:db/migration`, so `db/seed` never runs.
+- **Turn off Compose support:** `spring.docker.compose.enabled=false`.
+- **Use real credentials:** from a secret store or environment variables, not `application.yml` (today it has the dev password `scango`).
+- **Run migrations once per release,** from a separate job, not from every pod at startup.
+
+### Keeping cached prices and promotions fresh
+
+Prices and promotions carry different risks, because of how the code uses them:
+
+- **A cached price can be stale at scan time, and the stale price is what the shopper pays.**
+  - The price is copied onto the cart line when the item is scanned, and the business rule is that the shopper pays what they saw. Nothing recomputes it later.
+  - So if a pod's cache still holds an old price when an item is scanned, the line keeps that old price. Checking the database at checkout can't correct it.
+  - Staleness doesn't spread, though: lines already in the cart are never changed by the cache.
+- **Promotions are recomputed on every read, and the engine re-checks each promotion's validity window against "now".** A stale promotion cache only affects the total until the next refresh, and the final calculation can bypass the cache.
+
+How each cache stays fresh:
+- **Prices:** the freshness of the cache *is* the freshness of the price charged, so the window has to be small and agreed with the business.
+  - **Invalidate on change:** when price updates from the POS (out of scope) are written to the database, publish a "prices changed for store X" event. Postgres `LISTEN/NOTIFY` is enough at this scale; a message broker works if one already exists. Every pod drops that store's entries.
+  - **Short TTL as a safety net:** e.g. 30–60 s, so a missed event can only leave a price stale for that long.
+  - **Agree the limit:** "a price change can take up to one TTL to reach the scanners, and items scanned in that window keep the old price". In practice this means scheduling price changes for quiet hours.
+  - **Stricter option:** don't cache prices at all. The price lookup is one primary-key read on `(store_id, product_id)`, so it's cheap enough to always read from the database, while still caching products and promotions. Choose this if even a short window of wrong prices is unacceptable.
+- **Promotions:**
+  - **Cache by store, including future ones:** cache all promotions that are active *or start within the next 24 hours*, not just those active right now. The engine already filters by `valid_from ≤ now < valid_to` on every calculation, so a promotion starts or ends at exactly the right moment even with a cached list.
+  - **New or changed promotions:** use the same event and TTL as prices.
+- **Checkout** (out of scope): bypass the promotion cache, recompute promotions from the database, and freeze the final amounts.
+  - This makes the *discounts* fresh.
+  - The line prices stay as they were captured at scan time, including any that came from a stale cache.
+
+### Also worth doing
+
+- **Data growth:**
+  - Archive or partition closed carts (`PAID`, `ABANDONED`) by date, so `cart` and `cart_item` stay small and hot.
+  - Add a job that abandons stale OPEN carts.
+- **Read replicas:** only if catalog reads still reach the database despite the cache. Scans must stay on the primary, because they need the lock.
+
 ## Run it (PowerShell)
 
 Requirements: JDK 17 or newer in `JAVA_HOME`, and Docker Desktop with its engine running.
@@ -374,17 +478,27 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8080/carts/1/items -Content
 Expected: a new `WEIGHTED` line with `weightKg` 1.250, `unitPrice` 7.90 (per kg) and `lineTotal` 9.88.
 Each run adds another line.
 
-To see the cart, or a rejected scan into the cart that is in checkout:
+To see the cart:
 
 ```powershell
 Invoke-RestMethod http://localhost:8080/carts/1 | ConvertTo-Json -Depth 10
+```
 
+A rejected scan into cart 2, which is in `CHECKOUT_IN_PROGRESS`:
+
+```powershell
+$body = @{ barcode = '7290000000015' } | ConvertTo-Json
 try {
     Invoke-RestMethod -Method Post -Uri http://localhost:8080/carts/2/items -ContentType 'application/json' -Body $body
 } catch {
-    $_.ErrorDetails.Message     # expected: 409 with "code":"CART_NOT_OPEN"
+    # Windows PowerShell 5.1 leaves $_.ErrorDetails.Message empty here, so read the body from the response stream.
+    "HTTP $([int]$_.Exception.Response.StatusCode)"
+    (New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd()
 }
 ```
+
+Expected: `HTTP 409`, then `{"status":409,"code":"CART_NOT_OPEN","message":"Cart 2 is CHECKOUT_IN_PROGRESS; items can only be scanned into an OPEN cart",...}`.
+Nothing is added to cart 2.
 
 In Windows PowerShell 5.1, `curl` is an alias for `Invoke-WebRequest`, so these examples use `Invoke-RestMethod`.
 
@@ -589,5 +703,5 @@ To repeat it: remove that one annotation line, run
 
 - Promotion types that combine different products (e.g. "bread + milk for 15"). See [Promotions](#promotions).
 - Showing each discount on its line (the API shows discounts per promotion only).
-- Caching active promotions. Today it's one indexed query per scan.
+- Caching, idempotency keys, monitoring and a production profile. See [Before production](#before-production-hundreds-of-stores).
 - Out of scope for the task: opening carts, checkout and payment, price updates from the POS, reporting to the POS, and user authentication.
