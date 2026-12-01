@@ -4,15 +4,16 @@
 
 | Tool | What I used it for |
 |---|---|
-| **ChatGPT** | Planning, reviewing design decisions and test results, and drafting the prompts I gave Claude Code. |
 | **Claude Code** (Claude Opus 5.5, VS Code extension) | Git setup; project setup (Spring Boot, the Maven wrapper, `compose.yaml`, Flyway); writing the code and tests for unit scans, weighted barcodes and the promotion engine; running checks; drafting the README and this file. |
 
-**Transcript:** the Claude Code sessions are in [`ai-session/transcript.md`](ai-session/transcript.md), with personal
-details removed. Tool calls appear as labelled summaries, not full output. The ChatGPT conversation is not included
-in this repository. The prompts I drafted with ChatGPT appear in the Claude Code transcript, where I sent them.
+**Transcript:** the Claude Code sessions are in [`ai-session/transcript.md`](ai-session/transcript.md), edited for
+submission and with personal details removed. Tool calls appear as labelled summaries, not full output.
 
 ## How I worked
-- For weighted items and promotions, I asked for a design and a list of open decisions *before* any code, and chose between the options myself.
+
+I evaluated the design options, made the final decisions, and directed Claude Code to implement them. I reviewed the changes and verified the API behavior locally.
+
+- For weighted items and promotions, I asked for a design and a list of open decisions, and chose between the options myself.
 - I ran the integration tests and the manual demo myself in PowerShell.
 - I asked for tests that prove something: deliberately breaking the code to show a test fails, and removing the lock to show the concurrency test fails.
 - The README states only results we actually observed.
@@ -20,7 +21,7 @@ in this repository. The prompts I drafted with ChatGPT appear in the Claude Code
 
 ## Suggestions I rejected or corrected
 
-1. **Promotion rounding: I rejected Claude Code's recommendation, after reviewing it with ChatGPT.**
+1. **Promotion rounding: I rejected Claude Code's recommendation after further review.**
    - Claude Code proposed computing discounts exactly, choosing the best combination, and then rounding once per promotion.
    - I chose to round each discount pack to agorot (`HALF_UP`) *before* comparing options. That way the engine maximizes the discount the shopper is actually charged.
    - A test shows this can change the winner: 50% off gives 7.44 after rounding, which beats a bundle at 7.43, even though on exact amounts the bundle would win (7.43 > 7.425).

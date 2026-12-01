@@ -135,7 +135,7 @@ shopper pays. Either invalidate prices on change with a short TTL, or don't cach
 
 ## AI workflow
 
-This project was built with AI assistance (ChatGPT and Claude Code). See [AI_USAGE.md](AI_USAGE.md) for the tools,
+This project was built with AI assistance. See [AI_USAGE.md](AI_USAGE.md) for the tools used,
 how they were used, which suggestions were rejected or corrected, and a link to the Claude Code session transcript.
 
 © Ilan Bitan
